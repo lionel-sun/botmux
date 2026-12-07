@@ -324,6 +324,60 @@ describe('managed lark-cli binding', () => {
       }
     },
   );
+  it('returns brokered owner content through a resumed runner without executing the native CLI', async () => {
+    const bin = join(dir, 'bin'); mkdirSync(bin);
+    const real = join(bin, 'lark-cli');
+    writeFileSync(real, '#!/usr/bin/env node\n' + fakeLarkHelpScript() + 'process.stdout.write("unexpected execution");\n', { mode: 0o755 });
+    symlinkSync(nodeTsRunnerPrefix().command, join(bin, 'node'));
+    const env = { PATH: bin, HOME: dir };
+    const setup = { env, dataDir: dir, sessionId: 'document-session', appId: defaults.appId };
+    const first = prepareLarkToolEnv(setup);
+    const binding = prepareLarkToolEnv(setup);
+    expect(binding.accessKey).toBe(first.accessKey);
+    const requests: unknown[] = [];
+    const document = { document: { content: 'verified source', revision_id: 3 } };
+    const server = createServer(async (req, res) => {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      requests.push(JSON.parse(body));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, appId: defaults.appId, mode: 'user', source: 'local-owner-document', document }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      binding.ipcPort = (server.address() as { port: number }).port;
+      writeFileSync(larkToolBindingPath(dir, 'document-session'), JSON.stringify(binding), { mode: 0o600 });
+      const result = await new Promise<{ code: number | null; out: string; err: string }>((resolve, reject) => {
+        const child = spawnTsScript(join(process.cwd(), 'src/lark-tool-runner.ts'), [
+          '--binding', larkToolBindingPath(dir, 'document-session'), '--', 'docs', '+fetch',
+          '--doc', 'Abc123456789', '--doc-format', 'markdown', '--as', 'user',
+        ], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+        let out = '', err = '';
+        child.stdout!.on('data', data => { out += data; });
+        child.stderr!.on('data', data => { err += data; });
+        child.once('error', reject);
+        child.once('close', code => resolve({ code, out, err }));
+      });
+      expect(result.code, result.err).toBe(0);
+      expect(requests).toEqual([{ mode: 'user', documentRead: { doc: 'Abc123456789', format: 'markdown' } }]);
+      expect(JSON.parse(result.out)).toEqual(document);
+    } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
+  });
+  it('names the owner document read only for a bot that brokers it', () => {
+    for (const locale of ['en', 'zh']) {
+      expect(larkToolPrompt(defaults.appId, locale)).not.toContain('docs +fetch');
+      expect(larkToolPrompt(defaults.appId, locale, false, false, true)).toContain('docs +fetch');
+      // Native and headless sessions never reach the broker.
+      expect(larkToolPrompt(defaults.appId, locale, false, true, true)).not.toContain('docs +fetch');
+      expect(larkToolPrompt(defaults.appId, locale, true, false, true)).not.toContain('docs +fetch');
+    }
+    const env: NodeJS.ProcessEnv = { PATH: '/usr/bin:/bin' };
+    prepareLarkToolEnv({ env, dataDir: dir, sessionId: 'session-document', appId: defaults.appId, ownerDocumentRead: true });
+    expect(readLarkToolBinding(larkToolBindingPath(dir, 'session-document')).ownerDocumentRead).toBe(true);
+    expect(larkToolPromptFromEnv('en', env)).toContain('docs +fetch');
+    prepareLarkToolEnv({ env, dataDir: dir, sessionId: 'session-plain', appId: defaults.appId });
+    expect(larkToolPromptFromEnv('en', env)).not.toContain('docs +fetch');
+  });
   it('the guidance of a binding whose --as user is native never sends the agent to botmux auth request', () => {
     for (const locale of ['en', 'zh']) {
       for (const headless of [false, true]) {

@@ -216,6 +216,7 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
       attentionSendSupported,
       triggerUserAuth,
       larkToolAppId,
+      larkToolOwnerDocumentRead,
       promptInjection,
       replyDelivery,
       solo,
@@ -279,6 +280,7 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
           attentionSendSupported,
           triggerUserAuth,
           larkToolAppId,
+          larkToolOwnerDocumentRead,
           builtinSkillBlock: builtinSkillBlockForInjectsSessionContext(larkAppId, locale, {
             asksViaHook: false,
             whiteboardEnabled: whiteboardEnabled(),

@@ -45,6 +45,8 @@ export const LARK_TOOL_HELP: Record<string, string> = {
   skills: group('skills', ['list', 'read']),
   'docs +fetch': leaf('docs +fetch', `      --as string      identity
       --doc string     document
+      --doc-format string  content format
+      --detail string  detail level
       --scope string   scope
       --keyword string   keyword
       --dry-run        preview

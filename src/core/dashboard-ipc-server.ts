@@ -800,7 +800,7 @@ import { renderWebhookToolCredential, webhookGitPreDispatchProcesses } from './w
 import { webhookCredentialProofHeader } from '../platform/webhook-user.js';
 import { parseEntryAgent, type EntryAgent } from './entry-agent.js';
 import { assertEntryAgentBackend } from './opening-backend.js';
-import { allowsPersonalIdentityForTurn, isRunAsTurnId, isUnattendedIdentityTurnId, isWebhookCredentialTurn } from './workflow-event-turn.js';
+import { allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, isUnattendedIdentityTurnId, isWebhookCredentialTurn } from './workflow-event-turn.js';
 import {
   decideOwnerFallback,
   onlyOwnerSpoke,
@@ -835,6 +835,7 @@ import {
 } from './detached-scheduled-identity.js';
 import { noteSenderUnionId } from './platform-credential-source.js';
 import { larkToolBindingPath, readLarkToolBinding } from './lark-tool-binding.js';
+import { isOwnerDocumentInvocation, readLocalOwnerDocument, LocalDocumentError, type OwnerDocumentRequest } from './local-owner-document.js';
 import { sessionAuthRequests } from './session-auth-requests.js';
 import { chooseTurnSpeaker, governedSpeakers } from './turn-speakers.js';
 import { resolveUserToken } from '../utils/user-token.js';
@@ -5885,10 +5886,12 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     || !boundLarkToolRequest(req, params.sessionId, targetLarkAppId, botConfig)) {
     return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
   }
-  if (!body || Object.keys(body).some(key => !['mode', 'as', 'policyOnly', 'machineCredential'].includes(key)) || !['bot', 'user'].includes(String(body.mode))
+  if (!body || Object.keys(body).some(key => !['mode', 'as', 'policyOnly', 'machineCredential', 'documentRead'].includes(key)) || !['bot', 'user'].includes(String(body.mode))
     || body.policyOnly !== undefined && typeof body.policyOnly !== 'boolean'
     || body.machineCredential !== undefined && (body.machineCredential !== true || body.mode !== 'user' || body.policyOnly === true)
-    || (body.as !== undefined && (body.mode !== 'user' || typeof body.as !== 'string'))) {
+    || (body.as !== undefined && (body.mode !== 'user' || typeof body.as !== 'string'))
+    || (body.documentRead !== undefined && (body.mode !== 'user' || body.policyOnly !== undefined
+      || body.machineCredential !== undefined || !isOwnerDocumentInvocation(body.documentRead)))) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_lark_tool_request' });
   }
   res.setHeader('cache-control', 'no-store');
@@ -6172,17 +6175,6 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       return jsonRes(res, 403, { ok: false, error: 'runAs person is not allowed to operate this bot in the target chat' });
     }
   }
-  // The bot application's own grant first (the owner keeps its wider scopes);
-  // anyone else can only get credentials through the platform, since a bot
-  // app's availability range normally excludes them.
-  // A follow-up authorization step must name the same person, or its entry goes to the turn's default speaker.
-  const asPrefix = body.as !== undefined ? `BOTMUX_AS=${body.as} ` : '';
-  const larkPolicy = boundLarkPlatformPolicy(bot);
-  const resolved = await resolveBoundLarkUserCredential({
-    bot, openId: sender, sessionId: params.sessionId, turnId, delegated: !!delegated,
-    ...(delegated ? { unionId: delegated.unionId } : {}),
-    botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId, undefined, bot.openApiBaseUrl),
-  });
   const stableAfterAwait = () => liveOrigin?.turnId
     ? (!!ds && findActiveBySessionId(params.sessionId) === ds && ds.session.status === 'active'
       && (!execution || currentTurnPeerAttestationStable(execution, executionInput!))
@@ -6239,6 +6231,67 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     && (!botActorOwner || sameVerifiedBotActorOwner(liveBotActorOwnerForOrigin(ds, ds?.managedTurnOrigin), botActorOwner))
     && (!!detachedForUser || JSON.stringify(getLarkToolDelegation(config.session.dataDir, params.sessionId, identityTurnId ?? turnId)) === JSON.stringify(delegated));
   const refusalIfChanged = () => jsonRes(res, 409, { ok: false, error: 'The current requesting user changed; retry the command' });
+  // bots.json localOwnerDocumentRead: the owner's own `docs +fetch` in a turn the
+  // owner started is read through the host lark-cli login (core/local-owner-document).
+  // Only content comes back; every other caller keeps the credential path below.
+  const localDocumentPolicy = bot.localOwnerDocumentRead;
+  if (body.documentRead !== undefined && localDocumentPolicy && ds && liveOrigin?.turnId && !detachedForUser
+    && !delegated && !ownerFallback && body.as === undefined && !usesBoundScheduledToolActor
+    && !isUnattendedIdentityTurnId(identityTurnId ?? turnId) && !isPersonActorTurnId(identityTurnId ?? turnId)
+    && liveOrigin.callerOpenId === sender && ownerOpenId === sender) {
+    // Linux attested the caller above. macOS attests it here, for this read
+    // only; the rest of the route keeps its non-Linux behaviour.
+    let documentExecutionInput: Parameters<typeof attestCurrentExecutionLoopbackPeer>[0] | undefined = executionInput;
+    let documentExecution = execution;
+    if (process.platform === 'darwin') {
+      const documentPeer = proxyPeer ? { ok: true as const, peer: proxyPeer } : await resolveLoopbackPeerProcesses({
+        remoteAddress: req.socket.remoteAddress, remotePort: req.socket.remotePort, localPort: req.socket.localPort,
+      });
+      documentExecutionInput = documentPeer.ok
+        ? { sessionId: params.sessionId, peer: documentPeer.peer, findSession: findActiveBySessionId } : undefined;
+      documentExecution = documentExecutionInput ? attestCurrentExecutionLoopbackPeer(documentExecutionInput) : null;
+    }
+    if (!documentExecution || !documentExecutionInput
+      || documentExecution.turnId !== turnId || documentExecution.callerOpenId !== sender) {
+      return jsonRes(res, 403, { ok: false, error: 'current_execution_unverified' });
+    }
+    if ('unsupported' in (body.documentRead as object)) {
+      return jsonRes(res, 400, { ok: false, error: 'local_document_unsupported_options: use lark-cli docs +fetch --doc <source URL> --doc-format markdown --as user; do not request OAuth again' });
+    }
+    const frozenExecution = documentExecution, frozenExecutionInput = documentExecutionInput;
+    const policySnapshot = JSON.stringify(localDocumentPolicy);
+    const documentContextCurrent = () => requestingUserStillCurrent()
+      && currentTurnPeerAttestationStable(frozenExecution, frozenExecutionInput)
+      && (() => {
+        try {
+          return JSON.stringify(getBot(bot.larkAppId).config.localOwnerDocumentRead) === policySnapshot
+            && getOwnerOpenId(bot.larkAppId) === sender;
+        } catch { return false; }
+      })();
+    try {
+      const document = await readLocalOwnerDocument({
+        policy: localDocumentPolicy, appId: bot.larkAppId, ownerOpenId: sender,
+        request: body.documentRead as OwnerDocumentRequest, isCurrent: documentContextCurrent,
+      });
+      if (!documentContextCurrent()) throw new LocalDocumentError('local_document_context_changed');
+      return jsonRes(res, 200, { ok: true, appId: bot.larkAppId, mode: 'user', document, source: 'local-owner-document' });
+    } catch (error) {
+      const failure = error instanceof LocalDocumentError ? error : new LocalDocumentError('local_document_cli_unavailable');
+      return jsonRes(res, failure.code === 'local_document_context_changed' ? 409 : 403,
+        { ok: false, error: failure.code, ...(failure.apiCode !== undefined ? { apiCode: failure.apiCode } : {}) });
+    }
+  }
+  // The bot application's own grant first (the owner keeps its wider scopes);
+  // anyone else can only get credentials through the platform, since a bot
+  // app's availability range normally excludes them.
+  // A follow-up authorization step must name the same person, or its entry goes to the turn's default speaker.
+  const asPrefix = body.as !== undefined ? `BOTMUX_AS=${body.as} ` : '';
+  const larkPolicy = boundLarkPlatformPolicy(bot);
+  const resolved = await resolveBoundLarkUserCredential({
+    bot, openId: sender, sessionId: params.sessionId, turnId, delegated: !!delegated,
+    ...(delegated ? { unionId: delegated.unionId } : {}),
+    botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId, undefined, bot.openApiBaseUrl),
+  });
   if (!requestingUserStillCurrent()) return refusalIfChanged();
   // The owner has not authorized this application yet: the agent asks for the
   // owner's authorization, which botmux delivers to the owner privately.

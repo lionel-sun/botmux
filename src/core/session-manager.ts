@@ -1374,13 +1374,14 @@ function credentialBoundaryForPrompt(
 ): string {
   if (!larkAppId) return '';
   try {
-    const policy = getBot(larkAppId).config.triggerUserAuth;
+    const botConfig = getBot(larkAppId).config;
     return buildManagedLarkToolPromptBlocks(
-      policy,
+      botConfig.triggerUserAuth,
       managedLarkToolAppIdForPrompt(larkAppId, sessionId, chatId, resume),
       locale,
       sessionIsNoTransport(larkAppId, chatId),
       speakers,
+      botConfig.localOwnerDocumentRead !== undefined,
     );
   } catch { return ''; }
 }

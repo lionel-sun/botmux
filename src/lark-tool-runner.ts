@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { readLarkToolBinding, parseLarkToolInvocation, larkToolChildEnv, larkToolPassthroughEnv, LARK_TOOL_ROUTE, larkToolPrompt } from './core/lark-tool-binding.js';
 import { larkToolExecutionArgs } from './core/lark-tool-command.js';
+import { ownerDocumentInvocation } from './core/local-owner-document.js';
 import { loopbackFetch } from './core/loopback-fetch.js';
 import { isHeadlessSessionChatId } from './core/types.js';
 import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from './platform/credential-grant-budget.js';
@@ -42,7 +43,8 @@ async function main(): Promise<void> {
     const port = parseDaemonIpcPort(findOnlineDaemon(binding.appId, binding.dataDir)?.ipcPort)
       ?? binding.ipcPort ?? Number(process.env.BOTMUX_DAEMON_IPC_PORT);
     if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) throw new Error('The bound bot daemon is unavailable');
-    const payload = JSON.stringify({ mode: invocation.mode, ...(isPassthrough ? { policyOnly: true } : {}), ...(invocation.mode === 'user' && process.env.BOTMUX_AS ? { as: process.env.BOTMUX_AS } : {}) });
+    const documentRead = invocation.mode === 'user' && !isPassthrough ? ownerDocumentInvocation(invocation.args) : undefined;
+    const payload = JSON.stringify({ mode: invocation.mode, ...(isPassthrough ? { policyOnly: true } : {}), ...(documentRead ? { documentRead } : {}), ...(invocation.mode === 'user' && process.env.BOTMUX_AS ? { as: process.env.BOTMUX_AS } : {}) });
     // `--as user` can run a platform credential grant inside this request.
     const request = async (body: string) => {
       const response = await loopbackFetch(`http://127.0.0.1:${port}/api/sessions/${encodeURIComponent(binding.sessionId)}/${LARK_TOOL_ROUTE}`, {
@@ -51,11 +53,19 @@ async function main(): Promise<void> {
       });
       const result = await response.json() as { ok?: boolean; policyOnly?: boolean; appId?: string; mode?: string;
         credentialType?: string; credential?: string; native?: boolean; error?: string; code?: string;
-        issuer?: string; actingAs?: string; brand?: string; userName?: string };
+        issuer?: string; actingAs?: string; brand?: string; userName?: string; source?: string; document?: unknown };
       if (!response.ok || result.ok !== true) throw new Error(result.error ?? result.code ?? 'lark_tool_identity_unavailable');
       return result;
     };
     let result = await request(payload);
+    if (result.source === 'local-owner-document') {
+      if (!documentRead || 'unsupported' in documentRead || result.appId !== binding.appId || result.mode !== 'user'
+        || !result.document || result.credential) {
+        throw new Error('Invalid host document response');
+      }
+      process.stdout.write(`${JSON.stringify(result.document, null, 2)}\n`);
+      return;
+    }
     // The daemon says `native` when this bot leaves `--as user` to the machine's own lark-cli login.
     native = invocation.mode === 'user' && result.native === true;
     let machine = false;
@@ -92,7 +102,7 @@ async function main(): Promise<void> {
     }
   }
   if (invocation.showHelp) {
-    process.stderr.write(`botmux: ${larkToolPrompt(binding.appId, process.env.LANG?.startsWith('zh') ? 'zh' : 'en', isHeadlessSessionChatId(process.env.BOTMUX_CHAT_ID ?? ''), binding.userNative === true)}\n`);
+    process.stderr.write(`botmux: ${larkToolPrompt(binding.appId, process.env.LANG?.startsWith('zh') ? 'zh' : 'en', isHeadlessSessionChatId(process.env.BOTMUX_CHAT_ID ?? ''), binding.userNative === true, binding.ownerDocumentRead === true)}\n`);
   }
   const args = larkToolExecutionArgs(invocation);
   const childEnv = isPassthrough || native

@@ -346,6 +346,9 @@ export interface CliAdapter {
      *  to state that lark-cli defaults to the bot even when other tools keep
      *  per-turn initiator credentials. */
     larkToolAppId?: string;
+    /** The bot brokers owner document reads (bots.json `localOwnerDocumentRead`);
+     *  injecting adapters forward it so the lark-cli guidance names that read. */
+    larkToolOwnerDocumentRead?: boolean;
     /** Env the CLI must forward to the SHELL COMMANDS it runs, not merely hold
      *  itself. Codex does not pass its own environment to shell subprocesses,
      *  so the trigger-user wrapper vars (BOTMUX_IDENTITY_BIN / ZDOTDIR /

@@ -17,6 +17,7 @@ import { parseInviteConfig, type InviteConfig } from './services/invite-config.j
 import { readGlobalConfigBestEffort } from './global-config.js';
 import { getTurnResultRuntime } from './core/turn-result-runtime.js';
 import { parseSandboxNetworkPolicy } from './core/sandbox-network-policy.js';
+import { parseLocalOwnerDocumentPolicy } from './core/local-owner-document.js';
 import type { Client as LarkClient } from '@larksuiteoapi/node-sdk';
 import { larkSdk } from './im/lark/lark-sdk.js';
 import { normalizeCodexInstancePool, registerCodexInstanceBot, clearCodexInstanceBots, validateCodexInstanceRoster } from './services/codex-instance-pool.js';
@@ -1918,6 +1919,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * 每次调用实时读取，改完立即生效。见 core/lark-user-owner-fallback.ts。
    */
   larkUserOwnerFallback?: boolean;
+  /** Opt-in host document reads for the current verified owner only; never exports credentials. */
+  localOwnerDocumentRead?: import('./core/local-owner-document.js').LocalOwnerDocumentPolicy;
   /**
    * Local file sandbox selection.
    *   true/"oncall" — per-session deny-by-default three-tier whitelist
@@ -4705,6 +4708,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     } catch (e) {
       throw new Error(`Bot config [${i}]: ${(e as Error).message}`);
     }
+    const localOwnerDocumentRead = parseLocalOwnerDocumentPolicy(entry.localOwnerDocumentRead);
     const codexBrowser = normalizeCodexBrowserConfig(
       entry.codexBrowser,
       `Bot config [${i}].codexBrowser`,
@@ -5288,6 +5292,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       ...(externalActorAuthorization ? { externalActorAuthorization } : {}),
       larkToolBinding: typeof entry.larkToolBinding === 'boolean' ? entry.larkToolBinding : undefined,
       larkUserOwnerFallback: typeof entry.larkUserOwnerFallback === 'boolean' ? entry.larkUserOwnerFallback : undefined,
+      ...(localOwnerDocumentRead ? { localOwnerDocumentRead } : {}),
       // Wire representation stays backwards compatible: oncall = legacy `true`;
       // only scratch is a string; off serializes as false.
       sandbox: sandboxMode === 'oncall' ? true : sandboxMode === 'scratch' ? 'scratch' : false,

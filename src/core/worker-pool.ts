@@ -28091,6 +28091,7 @@ function forkWorkerPrepared(
     ...(botCfg.triggerUserAuth ? { triggerUserAuth: botCfg.triggerUserAuth } : {}),
     ...(bytedcliContainment ? { bytedcliContainment } : {}),
     larkToolBinding: botCfg.larkToolBinding !== false,
+    ...(botCfg.localOwnerDocumentRead ? { localOwnerDocumentRead: true as const } : {}),
     // Startup commands run on every fresh spawn (incl. resume) so session-only
     // settings like `/effort ultracode` are re-established. Adopt sessions are
     // observed, not driven — forkAdoptWorker intentionally omits this.
@@ -43667,6 +43668,7 @@ function forkAdoptWorkerUnmetered(
     webPort: ds.session.webPort,
     larkAppId: botCfg.larkAppId,
     larkToolBinding: botCfg.larkToolBinding !== false,
+    ...(botCfg.localOwnerDocumentRead ? { localOwnerDocumentRead: true as const } : {}),
     // Freeze on the session transport capability: a no-transport session
     // (apiOnly bot OR HTTP virtual chat) must not even RECEIVE the real secret —
     // withholding it removes the capability rather than gating a tamperable flag

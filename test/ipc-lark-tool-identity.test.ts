@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, chmodSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, chmodSync, readFileSync, mkdirSync, symlinkSync } from 'node:fs';
 import { identityRefusalLines } from '../src/cli/identity-refusal-guidance.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +10,9 @@ import * as identities from '../src/im/lark/identity-cache.js';
 import * as tokens from '../src/utils/user-token.js';
 import * as sessionStore from '../src/services/session-store.js';
 import * as larkClient from '../src/im/lark/client.js';
+import * as ownerDocument from '../src/core/local-owner-document.js';
+import * as actorAttestation from '../src/core/current-actor-attestation.js';
+import { syntheticProcRoot } from './helpers/synthetic-proc.js';
 import { parseTriggerUserAuthConfig, type TriggerUserAuthCredentialSourceConfig } from '../src/services/trigger-user-auth.js';
 import * as bytedcliAuth from '../src/services/bytedcli-auth.js';
 import { __resetUnattendedNoticesForTest } from '../src/core/capability-authorization.js';
@@ -665,6 +668,147 @@ describe('session application identity route', () => {
     clock += 7200 * 1000;
     expect(await (await request('bot')).json()).toMatchObject({ credential: 'refreshed-token' });
     expect(post).toHaveBeenCalledTimes(2);
+  });
+  describe('host owner document reads (localOwnerDocumentRead)', () => {
+    // Attests the loopback caller against a synthetic procfs on every host, so
+    // the Linux route and the macOS document-only gate run the same proof.
+    function executionFixture() {
+      const proc = syntheticProcRoot({ parent: dir });
+      proc.addProcess({ pid: 90, startTime: 900 });
+      proc.addProcess({ pid: 100, ppid: 90, startTime: 1000 });
+      proc.addProcess({ pid: 101, ppid: 100, startTime: 2000 });
+      mkdirSync(join(proc.path, 'net'), { recursive: true });
+      mkdirSync(join(proc.path, '101', 'fd'), { recursive: true });
+      symlinkSync('socket:[4242]', join(proc.path, '101', 'fd', '7'));
+      session.worker.pid = 90;
+      session.localProcessAttestation = { backendType: 'pty', workerGeneration: session.workerGeneration, cliPid: 100, cliProcStart: '1000' };
+      session.managedTurnOrigin.preexistingProcessIdentities = ['100:1000'];
+      const resolve = actorAttestation.resolveLoopbackPeerProcesses;
+      const attest = actorAttestation.attestCurrentExecutionLoopbackPeer;
+      const stable = actorAttestation.currentTurnPeerAttestationStable;
+      vi.spyOn(actorAttestation, 'resolveLoopbackPeerProcesses').mockImplementation(input => {
+        writeFileSync(join(proc.path, 'net', 'tcp'),
+          `sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n0: 0100007F:${input.remotePort!.toString(16)} 0100007F:${input.localPort!.toString(16)} 01 00000000:00000000 00:00000000 00000000 1000 0 4242\n`);
+        return resolve({ ...input, procRoot: proc.path });
+      });
+      vi.spyOn(actorAttestation, 'attestCurrentExecutionLoopbackPeer').mockImplementation(input => attest({ ...input, procRoot: proc.path }));
+      vi.spyOn(actorAttestation, 'currentTurnPeerAttestationStable').mockImplementation((frozen, input) => stable(frozen, { ...input, procRoot: proc.path }));
+      return proc;
+    }
+    const documentRequest = (documentRead: unknown = { doc: 'Abc123456789', format: 'markdown' }) =>
+      fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+        body: JSON.stringify({ mode: 'user', documentRead }),
+      });
+    const documentBot = () => {
+      const botConfig = { larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', localOwnerDocumentRead: { binary: '/test/cli' } };
+      vi.mocked(bots.getBot).mockReturnValue({ config: botConfig } as any);
+      return botConfig;
+    };
+    it.each([true, false])('brokers documents only for the current owner (owner=%s)', async owner => {
+      executionFixture();
+      vi.spyOn(bots, 'getOwnerOpenId').mockReturnValue(owner ? 'ou_sender' : 'ou_other');
+      documentBot();
+      const read = vi.spyOn(ownerDocument, 'readLocalOwnerDocument').mockResolvedValue({ document: { content: 'verified source' } });
+      const response = await documentRequest();
+      expect(response.status).toBe(200);
+      const result = await response.json();
+      if (owner) {
+        expect(result).toMatchObject({ source: 'local-owner-document', document: { document: { content: 'verified source' } } });
+        expect(result).not.toHaveProperty('credential');
+        expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+        expect(read.mock.calls[0][0].isCurrent()).toBe(true);
+        session.managedTurnOrigin.turnId = 'om_next';
+        expect(read.mock.calls[0][0].isCurrent()).toBe(false);
+      } else {
+        expect(read).not.toHaveBeenCalled();
+        expect(result).toMatchObject({ credential: 'bound-user-token' });
+      }
+    });
+    it('keeps the credential path for a bot without the host document policy', async () => {
+      executionFixture();
+      vi.spyOn(bots, 'getOwnerOpenId').mockReturnValue('ou_sender');
+      const read = vi.spyOn(ownerDocument, 'readLocalOwnerDocument');
+      const response = await documentRequest();
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ credential: 'bound-user-token' });
+      expect(read).not.toHaveBeenCalled();
+    });
+    it('does not let an unrelated process borrow an owner turn through the static session key on macOS', async () => {
+      vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+      const proc = executionFixture();
+      proc.addProcess({ pid: 101, ppid: 1, startTime: 2000 });
+      vi.spyOn(bots, 'getOwnerOpenId').mockReturnValue('ou_sender');
+      documentBot();
+      const read = vi.spyOn(ownerDocument, 'readLocalOwnerDocument');
+      const response = await documentRequest();
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ error: 'current_execution_unverified' });
+      expect(read).not.toHaveBeenCalled();
+      expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+    });
+    it('attests the macOS caller only for the document read and leaves other macOS calls unchanged', async () => {
+      vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+      executionFixture();
+      vi.spyOn(bots, 'getOwnerOpenId').mockReturnValue('ou_sender');
+      documentBot();
+      vi.spyOn(ownerDocument, 'readLocalOwnerDocument').mockResolvedValue({ document: { content: 'verified source' } });
+      expect(await (await documentRequest()).json()).toMatchObject({ source: 'local-owner-document' });
+      expect(actorAttestation.resolveLoopbackPeerProcesses).toHaveBeenCalledTimes(1);
+      vi.mocked(actorAttestation.resolveLoopbackPeerProcesses).mockClear();
+      expect(await (await request('user')).json()).toMatchObject({ credential: 'bound-user-token' });
+      expect(actorAttestation.resolveLoopbackPeerProcesses).not.toHaveBeenCalled();
+    });
+    it.each(['turn', 'owner', 'policy'])('withholds the broker result when %s changes before the IPC response', async change => {
+      executionFixture();
+      const owner = vi.spyOn(bots, 'getOwnerOpenId').mockReturnValue('ou_sender');
+      const botConfig = documentBot();
+      vi.spyOn(ownerDocument, 'readLocalOwnerDocument').mockImplementation(async input => {
+        expect(input.isCurrent()).toBe(true);
+        queueMicrotask(() => {
+          if (change === 'turn') session.managedTurnOrigin.turnId = 'om_next';
+          if (change === 'owner') owner.mockReturnValue('ou_other');
+          if (change === 'policy') botConfig.localOwnerDocumentRead.binary = '/other/cli';
+        });
+        return { document: { content: 'protected content' } };
+      });
+      const response = await documentRequest();
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({ ok: false, error: 'local_document_context_changed' });
+      expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+    });
+    it('rejects unsupported owner document options without starting OAuth', async () => {
+      executionFixture();
+      vi.spyOn(bots, 'getOwnerOpenId').mockReturnValue('ou_sender');
+      documentBot();
+      const read = vi.spyOn(ownerDocument, 'readLocalOwnerDocument');
+      const response = await documentRequest({ unsupported: true });
+      expect(response.status).toBe(400);
+      expect(read).not.toHaveBeenCalled();
+      expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+    });
+    it.each([
+      [{ doc: 'Abc123456789', format: 'pdf' }], [{ doc: 'https://evil.example/docx/Abc123456789', format: 'xml' }],
+      [{ unsupported: true, doc: 'Abc123456789' }], ['Abc123456789'],
+    ])('refuses a malformed document request %j before any identity work', async documentRead => {
+      documentBot();
+      const read = vi.spyOn(ownerDocument, 'readLocalOwnerDocument');
+      const response = await documentRequest(documentRead);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ ok: false, error: 'invalid_lark_tool_request' });
+      expect(read).not.toHaveBeenCalled();
+    });
+    it('does not broker a delegated turn even when it targets the owner', async () => {
+      await delegate({ targetOpenId: 'ou_sender' });
+      executionFixture();
+      vi.spyOn(bots, 'getOwnerOpenId').mockReturnValue('ou_sender');
+      vi.mocked(bots.getBot)('cli_bound').config.localOwnerDocumentRead = { binary: '/test/cli' };
+      const read = vi.spyOn(ownerDocument, 'readLocalOwnerDocument');
+      vi.mocked(tokens.resolveUserToken).mockResolvedValue('target-grant');
+      const response = await documentRequest();
+      expect(read).not.toHaveBeenCalled();
+      expect(await response.json()).toMatchObject({ ok: true, credential: 'target-grant' });
+    });
   });
   it('uses the same user path on macOS without process attestation', async () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
