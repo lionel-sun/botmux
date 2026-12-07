@@ -6,6 +6,8 @@ export interface InteractionSession {
   sessionId: string; larkAppId?: string; status: string; chatId: string;
   scope?: string; rootMessageId?: string; ownerOpenId?: string;
   chatType?: string; vcMeetingReceiver?: unknown;
+  /** The daemon's live native IM turn, from host state only (never the request body). */
+  currentRequest?: { turnId: string; actorOpenId: string; workerGeneration: number };
 }
 export interface InteractionContextDependencies {
   findActive(sessionId: string): InteractionSession | undefined;
@@ -39,10 +41,14 @@ export function observeInteractionContext(
   const actorOpenId = body.actorOpenId ?? session.ownerOpenId;
   if (typeof actorOpenId !== 'string') return fail(409, 'interaction_actor_required');
   const canTalk = deps.canTalk(request.daemonAppId, session.chatId, actorOpenId, session.chatType as 'group' | 'p2p') === true;
+  const current = session.currentRequest;
+  const currentRequest = current?.actorOpenId === actorOpenId && /^om_[A-Za-z0-9_-]+$/.test(current.turnId)
+    && Number.isSafeInteger(current.workerGeneration) && current.workerGeneration > 0
+    ? { turnId: current.turnId, workerGeneration: current.workerGeneration, admitted: true } : null;
   return { status: 200, body: { ok: true, schemaVersion: 1, context: {
     larkAppId: request.daemonAppId, sessionId: session.sessionId, status: 'active',
     chatId: session.chatId, rootMessageId: session.scope === 'thread' ? session.rootMessageId : null,
     scope: session.scope, chatType: session.chatType, ownerOpenId: session.ownerOpenId || null,
-    actorOpenId, canTalk, observedAt: new Date().toISOString(),
+    actorOpenId, canTalk, currentRequest, observedAt: new Date().toISOString(),
   } } };
 }

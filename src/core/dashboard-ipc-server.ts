@@ -2873,7 +2873,12 @@ ipcRoute('POST', '/api/sessions/:sessionId/interaction-context', async (req, res
     const result = observeInteractionContext({ trustedHost: true, daemonAppId: cachedLarkAppId, sessionId: params.sessionId, body }, {
       findActive(id) {
         const ds = findActiveBySessionId(id);
-        return ds ? { ...ds.session, larkAppId: ds.larkAppId, chatType: ds.chatType } : undefined;
+        const origin = ds?.managedTurnOrigin;
+        const currentRequest = ds?.worker && !ds.worker.killed && ds.workerGeneration
+          && origin?.turnId && origin.callerOpenId && !ds.terminalIdentityTurnIds?.has(origin.turnId)
+          ? { turnId: origin.turnId, actorOpenId: origin.callerOpenId, workerGeneration: ds.workerGeneration }
+          : undefined;
+        return ds ? { ...ds.session, larkAppId: ds.larkAppId, chatType: ds.chatType, currentRequest } : undefined;
       },
       canTalk: evaluateAskAnswerTalk,
     });

@@ -5,6 +5,17 @@ const session: InteractionSession = { sessionId: 's1', larkAppId: 'app1', status
   scope: 'thread', rootMessageId: 'om_root', ownerOpenId: 'ou_owner', chatType: 'group' };
 const request = { trustedHost: true, daemonAppId: 'app1', sessionId: 's1', body: { larkAppId: 'app1', actorOpenId: 'ou_owner' } };
 describe('current host interaction context', () => {
+  it('separates a previously admitted request from current permission and rejects claimed admission', () => {
+    const currentRequest = { turnId: 'om_received', actorOpenId: 'ou_owner', workerGeneration: 3 };
+    const deps = { findActive: () => ({ ...session, currentRequest }), canTalk: () => false };
+    const result = observeInteractionContext(request, deps);
+    expect(result.body.context).toMatchObject({ canTalk: false,
+      currentRequest: { admitted: true, turnId: 'om_received', workerGeneration: 3 } });
+    expect(observeInteractionContext({ ...request, body: { ...request.body, actorOpenId: 'ou_other' } }, deps).body.context)
+      .toMatchObject({ currentRequest: null });
+    expect(observeInteractionContext({ ...request, body: { ...request.body, currentRequest } },
+      { ...deps, findActive: () => session }).body.context).toMatchObject({ currentRequest: null });
+  });
   it('reads authoritative identity and current native talk decision without exposing data paths', () => {
     const talk = vi.fn(() => true);
     const result = observeInteractionContext({ ...request, body: { ...request.body, chatId: 'oc_forged', ownerOpenId: 'ou_forged' } },

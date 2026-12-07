@@ -15903,6 +15903,34 @@ describe('host interaction context observation', () => {
       expect(permitted.bodyText).not.toContain('forged');
     } finally { workerPool.setActiveSessionsRegistry(previous ?? new Map()); }
   });
+  it('reports the live native turn of the actor from daemon state only', async () => {
+    const app = 'cli_interaction_turn_test';
+    const sessionId = 'interaction-turn-session';
+    registerBot({ larkAppId: app, larkAppSecret: 'fixture-secret', allowedUsers: ['ou_owner'] });
+    const ds: any = {
+      larkAppId: app, chatType: 'group', worker: { killed: false }, workerGeneration: 4,
+      managedTurnOrigin: { turnId: 'om_live', callerOpenId: 'ou_owner' },
+      session: { sessionId, larkAppId: app, status: 'active', chatId: 'oc_origin',
+        scope: 'thread', rootMessageId: 'om_origin', ownerOpenId: 'ou_owner' },
+    };
+    const previous = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map([['interaction-turn', ds]]));
+    try {
+      setLarkAppId(app); setIpcAuthSecret(TEST_IPC_SECRET);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      const path = `/api/sessions/${sessionId}/interaction-context`;
+      const query = (extra: Record<string, unknown> = {}) => requestJson(handle!.port, path, { method: 'POST',
+        body: JSON.stringify({ larkAppId: app, ...extra }),
+        headers: { ...trustedHostHeaders('POST', path, handle!.port), 'content-type': 'application/json' } });
+      expect((await query()).json.context.currentRequest).toEqual({ turnId: 'om_live', workerGeneration: 4, admitted: true });
+      expect((await query({ actorOpenId: 'ou_other' })).json.context.currentRequest).toBeNull();
+      ds.terminalIdentityTurnIds = new Set(['om_live']);
+      expect((await query()).json.context.currentRequest).toBeNull();
+      ds.terminalIdentityTurnIds = undefined;
+      ds.worker.killed = true;
+      expect((await query()).json.context.currentRequest).toBeNull();
+    } finally { workerPool.setActiveSessionsRegistry(previous ?? new Map()); }
+  });
 });
 
 describe('PUT /api/bot-card-prefs — reply footer master and blocks', () => {
