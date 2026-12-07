@@ -195,6 +195,8 @@ export function buildFooterAddressing(
     hasExplicitMention?: boolean;
     hasExplicitBotMention?: boolean;
     knownBotOpenIds?: Set<string>;
+    /** Chat-scope per-turn addressee; replaces the owner outside oncall/substitute. */
+    turnAddresseeOpenId?: string;
   },
 ): { sendTo: string | undefined; cc: string[] } {
   const owner = s.ownerOpenId;
@@ -209,7 +211,10 @@ export function buildFooterAddressing(
     return { sendTo: undefined, cc: [] };
   }
 
-  if (!opts.isOncall && !opts.isSubstitute) return { sendTo: ownerHuman, cc: [] };
+  if (!opts.isOncall && !opts.isSubstitute) {
+    const turnAddressee = opts.turnAddresseeOpenId;
+    return { sendTo: turnAddressee && !botIds.has(turnAddressee) ? turnAddressee : ownerHuman, cc: [] };
+  }
 
   const caller = s.lastCallerOpenId ?? owner;
   const quoteSenderMatchesCaller = !!caller && s.quoteTargetSenderOpenId === caller;

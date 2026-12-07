@@ -2497,6 +2497,9 @@ export interface FrozenSessionReplyContext {
   quoteTargetId?: string;
   replyTargetSenderOpenId?: string;
   replyTargetSenderIsBot?: boolean;
+  /** Chat-scope only: resolved at ingress when the bot owner quoted another
+   * human's message; the footer addresses that human instead of the sender. */
+  footerAddresseeOpenId?: string;
   /**
    * The inbound message that opened this turn already carried a Lark
    * `thread_id` — i.e. it arrived from INSIDE a topic, not from the group's

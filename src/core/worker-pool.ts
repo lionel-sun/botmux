@@ -255,7 +255,7 @@ import {
   initialPiLaunchSessionTitle,
 } from './initial-native-rename.js';
 import { effectiveReplyDelivery, resolveLegacyReplyDeliveryForSession } from './reply-delivery.js';
-import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyRequester, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
+import { chatTurnHumans, fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyRequester, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
 import { updateMessage, deleteMessage, listChatMessages, listThreadMessages, pinMessage, unpinMessage, listChatPins, sendEphemeralCard, sendUserMessage, addReaction, removeReaction, getMessageChatId, resolveCurrentChatBotOpenIdsByLarkAppIds, MessageWithdrawnError, MessageUpdateExpiredError, type LarkPinRecord } from '../im/lark/client.js';
 import {
   externalAuthorizationTerminalReceiptKindFor,
@@ -465,7 +465,7 @@ import { isRemoteBackendSession, isRemoteBackendType, isSuspendableBackendType, 
 import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { recordQuarantinedLauncherEnvKeys } from './mojo-launcher-env-quarantine.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
-import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota } from '../bot-registry.js';
+import { findOncallChatForAnyBot, getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota } from '../bot-registry.js';
 import { assistantInitFields, resolveNextForkLaunchFacts } from './assistant-mode.js';
 import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
 import { resolveHiddenStreamingCardButtons, resolveStreamingCardCommandButtons, resolveStreamingCardFoldedLayout, streamingCardCommandDigest } from '../im/lark/streaming-card-buttons.js';
@@ -6524,6 +6524,23 @@ function daemonCardFooterRecipientOpenId(ds: DaemonSession): string | undefined 
   if (ds.session.quoteTargetSenderOpenId === owner && ds.session.quoteTargetSenderIsBot === true) return undefined;
   try { return loadKnownBotOpenIdsForApp(ds.larkAppId).has(owner) ? undefined : owner; }
   catch { return owner; }
+}
+
+/** Same per-turn humans `botmux send` uses for an ordinary chat-scope turn;
+ * oncall (bound by any bot) and substitute turns keep the owner fallback below.
+ * A scheduled or background-wake final replies under another turn's anchor and
+ * must not borrow that turn's sender or quoted human. */
+function chatTurnFinalHumans(
+  ds: DaemonSession,
+  msg: Extract<WorkerToDaemon, { type: 'final_output' }>,
+): { senderOpenId?: string; quotedOpenId?: string } {
+  if (ds.scope !== 'chat' || (msg.replyTurnId && msg.replyTurnId !== msg.turnId) || isSubstituteTurn(ds, msg.turnId)) return {};
+  try {
+    if (findOncallChatForAnyBot(ds.chatId)) return {};
+    return chatTurnHumans(ds.session, msg.turnId, loadKnownBotOpenIdsForApp(ds.larkAppId));
+  } catch {
+    return {};
+  }
 }
 
 interface ZeroPromptFinalInitiator {
@@ -42462,7 +42479,8 @@ function deliverFinalOutput(
       const automaticRequesterIsBot = requesterEvidence === 'bot';
       const ordinaryRequesterNotHuman = ordinaryImReply && !zeroPromptReply
         && automaticRequesterOpenId !== undefined && requesterEvidence !== 'human';
-      const requesterOpenId = managedReceiver || (zeroPromptReply && reportInsteadOfAt) || automaticRequesterIsBot
+      const chatTurn = zeroPromptReply ? undefined : chatTurnFinalHumans(ds, msg);
+      const turnRequesterOpenId = managedReceiver || (zeroPromptReply && reportInsteadOfAt) || automaticRequesterIsBot
         || ordinaryRequesterNotHuman || (runnerDispatchReportBound && requesterEvidence !== 'human')
         ? undefined
         : automaticRequesterOpenId ?? (zeroPromptReply
@@ -42471,6 +42489,9 @@ function deliverFinalOutput(
             || (runnerDispatchReportBound && !runnerDispatchOwnerIsHuman)
             ? undefined
             : daemonCardFooterRecipientOpenId(ds));
+      // Local: when the bot owner quoted another human, address that human.
+      const requesterOpenId = chatTurn?.quotedOpenId && turnRequesterOpenId !== undefined
+        && turnRequesterOpenId === chatTurn.senderOpenId ? chatTurn.quotedOpenId : turnRequesterOpenId;
       if (attempt === 0 && ordinaryImReply && !remoteReply && !effectiveRequesterOpenId) {
         logger.warn(`[${t}] Automatic final has no requester for turn ${replyTurnId}`);
       } else if (attempt === 0 && ordinaryRequesterNotHuman && requesterEvidence === 'unknown') {
@@ -42568,7 +42589,8 @@ function deliverFinalOutput(
         }
       }
       // The turn's requester, even when the body addressed the reply elsewhere.
-      const feedbackRequesterSubjectId = requesterOpenId;
+      const feedbackRequesterSubjectId = chatTurn?.quotedOpenId && requesterOpenId === chatTurn.quotedOpenId
+        ? chatTurn.senderOpenId : requesterOpenId;
       // `reviewers`/`everyone` audiences gate clicks without a human requester,
       // so the control is valid even for an ownerless bot-triggered session with
       // no human recipient; `requester` audience still needs the recipient to be

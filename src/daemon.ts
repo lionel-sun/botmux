@@ -967,7 +967,7 @@ import {
 import { parseCollabKickoffRequest, validateCollabKickoffPrepare, type CollabKickoffMutation } from './core/collab-kickoff-ipc.js';
 import { prepareCollabKickoff, startCollabKickoff, cancelCollabKickoff, readCollabKickoffOperation } from './core/collab-kickoff-store.js';
 import { collabPayloadHash } from './services/collab-group-config.js';
-import { beginReplyTargetTurn, buildTurnParticipantsFrom, chatSessionAnsweredRootAtTopLevel, fallbackTurnId, frozenReplyContextForTurn, isHumanInboundTurnId, isSubstituteTurn, pickTurnReplyTarget, registryTurnMayAuthenticateHuman, resolveInboundReplyTarget, resolveSessionReplyTarget, syncReplyTargetState } from './core/reply-target.js';
+import { beginReplyTargetTurn, buildTurnParticipantsFrom, chatSessionAnsweredRootAtTopLevel, fallbackTurnId, frozenReplyContextForTurn, isHumanInboundTurnId, isSubstituteTurn, pickTurnReplyTarget, registryTurnMayAuthenticateHuman, resolveInboundReplyTarget, resolveOwnerQuotedFooterAddressee, resolveSessionReplyTarget, syncReplyTargetState } from './core/reply-target.js';
 import { sameTrustedPrincipal } from './core/active-turn-authority.js';
 import { resolveStreamingCardTitle } from './core/cli-auto-title.js';
 import { isSerialGroupInput, trustedSessionController } from './core/trusted-session-controller.js';
@@ -29252,6 +29252,32 @@ function buildTurnParticipants(
   );
 }
 
+/** Chat-scope footer addressee for a human turn in which the bot owner quotes
+ *  another human. Undefined means no lookup is needed, so ordinary turns take
+ *  no extra await. The lookup never rejects; a slow or failed one omits the field.
+ *  Inside a topic Lark sets parent_id to the topic root on every plain reply, so
+ *  only a parent other than the root is a quote there; outside a topic a reply
+ *  to a top-level message has parent_id === root_id and is a quote. */
+function resolveTurnFooterAddressee(
+  larkAppId: string,
+  scope: 'thread' | 'chat',
+  parsed: Pick<LarkMessage, 'parentId' | 'rootId' | 'threadId' | 'senderType'>,
+  senderOpenId: string | undefined,
+  senderIsBot: boolean,
+): Promise<string | undefined> | undefined {
+  if (scope !== 'chat' || senderIsBot || parsed.senderType !== 'user' || !parsed.parentId || !senderOpenId) return undefined;
+  if (parsed.threadId && parsed.parentId === parsed.rootId) return undefined;
+  const ownerOpenId = getOwnerOpenId(larkAppId) ?? resolvePrimaryOwnerOpenId(larkAppId);
+  if (senderOpenId !== ownerOpenId) return undefined;
+  return resolveOwnerQuotedFooterAddressee({
+    senderOpenId,
+    ownerOpenId,
+    parentId: parsed.parentId,
+    getMessageDetail: id => getMessageDetail(larkAppId, id, { userCardContent: false, userIdType: 'open_id', timeoutMs: 1_500 }),
+    timeoutMs: 1_500,
+  });
+}
+
 
 
 /** Preserve the established mid-session passthrough semantics when a cold-start
@@ -31343,6 +31369,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     parsed.content,
     parsed.mentions,
   );
+  const footerAddresseeLookup = resolveTurnFooterAddressee(larkAppId, scope, parsed, senderOpenId, isForeignBotSender);
   const newTopicSender = await resolveSender(larkAppId, senderOpenId, parsed.senderType, { messageId });
 
   refreshCliVersion(botCfg);
@@ -31512,6 +31539,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   const now = Date.now();
   setDirectChatDisplayNameFromSender(session, chatType, newTopicSender);
   const groupChatName = await groupChatNamePromise;
+  const footerAddresseeOpenId = footerAddresseeLookup ? await footerAddresseeLookup : undefined;
   if (groupChatName) session.chatDisplayName = groupChatName;
   session.larkAppId = larkAppId;
   // Foreign-bot senders own nothing (see isForeignBotSender above); owner stays
@@ -31641,7 +31669,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // Turn key is the reply anchor (== messageId outside session-group births) so
   // the per-turn reply context and currentReplyTarget.turnId line up with the
   // worker's turn id — current-turn provenance requires that equality.
-  beginReplyTargetTurn(ds, replyRootId, replyAnchorId, new Date().toISOString(), { quoteOnly: substituteReplyMode === 'quote', substitute: !!substituteTrigger, senderOpenId, participants: newTopicWindow.participants, participantsIncomplete: newTopicWindow.incomplete, inThread: !!parsed.threadId, foldedRootId: ctx.foldedRootId, sourceMessageId: parsed.messageId });
+  beginReplyTargetTurn(ds, replyRootId, replyAnchorId, new Date().toISOString(), { quoteOnly: substituteReplyMode === 'quote', substitute: !!substituteTrigger, senderOpenId, participants: newTopicWindow.participants, participantsIncomplete: newTopicWindow.incomplete, inThread: !!parsed.threadId, foldedRootId: ctx.foldedRootId, sourceMessageId: parsed.messageId, footerAddresseeOpenId });
   sessionStore.updateSession(ds.session);
   const registration = await claimNewDaemonSession(activeSessions, ds);
   if (!registration.accepted) {
@@ -33715,6 +33743,9 @@ async function handleThreadReplyAdmittedInner(
     senderOpenIdForPrefix !== selfBotOpenId &&
     (isBotSenderType ||
       isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenIdForPrefix));
+  const footerAddresseeLookup = ctx.crossChatThreadFollowUp
+    ? undefined
+    : resolveTurnFooterAddressee(larkAppId, scope, parsed, senderOpenIdForPrefix, isForeignBot);
   if (await reconcileRetiredInputBeforeBirth(ctx, parsed, resources, creatorFactsFromTrustedCaller(larkAppId,
     trustedCallerForTurn(larkAppId, senderOpenIdForPrefix, parsed.senderUnionId, senderIsBotTriState(parsed.senderType, isForeignBot)), parsed.messageId))) return;
   const nativeBirthEvent = ctx.completionProposalContinuation || ctx.cascadeBodyReentry ? undefined
@@ -34316,6 +34347,8 @@ async function handleThreadReplyAdmittedInner(
     markIngressAdmitted(ctx);
     return;
   }
+  // Settled before the session is read so every reply-target write below sees it.
+  const footerAddresseeOpenId = footerAddresseeLookup ? await footerAddresseeLookup : undefined;
   // `dsPre` only until the continuity step below may resume a closed session;
   // `ds` is then const so TypeScript keeps its narrowing in later closures.
   let dsPre = workflowGate ? workflowGate.session.current : activeSessions.get(runtimeSessionKey);
@@ -34435,6 +34468,7 @@ async function handleThreadReplyAdmittedInner(
         inThread: !!parsed.threadId,
         foldedRootId: ctx.foldedRootId,
         sourceMessageId: parsed.messageId,
+        footerAddresseeOpenId,
         ...(crossChatOrigin ? { crossChatOrigin } : {}),
       });
       if (callerOpenId && !ctx.crossChatThreadFollowUp) dsPre.session.lastCallerOpenId = callerOpenId;
@@ -34792,6 +34826,7 @@ async function handleThreadReplyAdmittedInner(
       inThread: !!parsed.threadId,
       foldedRootId: ctx.foldedRootId,
       sourceMessageId: parsed.messageId,
+      footerAddresseeOpenId,
       ...(crossChatOrigin ? { crossChatOrigin } : {}),
     });
     if (callerOpenId && !ctx.crossChatThreadFollowUp && ds.session.lastCallerOpenId !== callerOpenId) {
@@ -35355,7 +35390,7 @@ async function handleThreadReplyAdmittedInner(
       : 'thread';
     const autoCreatePostAt = prepared?.postParticipantMentions ?? collectPostAtMentions(data?.message, ctx.forwardSeedData?.message);
     const autoCreateWindow = buildTurnParticipants(larkAppId, senderOId, senderIsBotTriState(parsed.senderType, isForeignBot), parsed.mentions, autoCreateSender?.name, autoCreatePostAt);
-    beginReplyTargetTurn(newDs, replyRootId, parsed.messageId, new Date().toISOString(), { quoteOnly: substituteReplyMode === 'quote', substitute: !!substituteTrigger, senderOpenId: senderOId, participants: autoCreateWindow.participants, participantsIncomplete: autoCreateWindow.incomplete, inThread: !!parsed.threadId, foldedRootId: ctx.foldedRootId, sourceMessageId: parsed.messageId });
+    beginReplyTargetTurn(newDs, replyRootId, parsed.messageId, new Date().toISOString(), { quoteOnly: substituteReplyMode === 'quote', substitute: !!substituteTrigger, senderOpenId: senderOId, participants: autoCreateWindow.participants, participantsIncomplete: autoCreateWindow.incomplete, inThread: !!parsed.threadId, foldedRootId: ctx.foldedRootId, sourceMessageId: parsed.messageId, footerAddresseeOpenId });
     sessionStore.updateSession(newDs.session);
     const registration = await claimNewDaemonSession(activeSessions, newDs);
     if (!registration.accepted) {

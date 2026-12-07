@@ -45,6 +45,10 @@ function runSend(input: {
   /** Attach an image and flip the dispatcher's in-topic session to this status
    *  while the upload is in flight. */
   dispatcherSessionDuringUpload?: 'active' | 'closed';
+  scope?: 'thread' | 'chat';
+  footerAddresseeOpenId?: string;
+  /** Turn off the explicit @-decision gate so the default footer addressee shows. */
+  noMentionDecisionGate?: boolean;
 }): FooterRun {
   const root = mkdtempSync(join(tmpdir(), 'botmux-dispatch-footer-'));
   const dataDir = join(root, 'data');
@@ -86,15 +90,16 @@ function runSend(input: {
     seedPersistedSessionRows(dataDir, APP, {
       [SESSION]: {
         sessionId: SESSION, larkAppId: APP, chatId: 'oc_test',
-        scope: 'thread', rootMessageId: ROOT, status: 'active', cliId: 'dsh',
+        scope: input.scope ?? 'thread', rootMessageId: ROOT, status: 'active', cliId: 'dsh',
         chatType: 'group', workingDir: root, ownerOpenId: input.ownerOpenId,
         turnReplyContexts: {
           om_turn_1: {
-            target: { mode: 'thread', rootMessageId: ROOT },
+            target: input.scope === 'chat' ? { mode: 'plain', chatId: 'oc_test' } : { mode: 'thread', rootMessageId: ROOT },
             sourceMessageId: 'om_turn_1',
             quoteTargetId: 'om_turn_1',
             replyTargetSenderOpenId: input.humanSender ?? DISPATCHER,
             replyTargetSenderIsBot: !input.humanSender,
+            ...(input.footerAddresseeOpenId ? { footerAddresseeOpenId: input.footerAddresseeOpenId } : {}),
           },
         },
         // The `--mention-back` gate reads this per-turn participant window.
@@ -139,6 +144,7 @@ function runSend(input: {
         BOTS_CONFIG: join(root, 'bots.json'),
         BOTMUX_SESSION_ID: SESSION, BOTMUX_LARK_APP_ID: APP, BOTMUX_TURN_ID: 'om_turn_1',
         BOTMUX_TEST_CAPTURE_HTTP: '1',
+        ...(input.noMentionDecisionGate ? { BOTMUX_REQUIRE_MENTION_DECISION: 'false' } : {}),
         ...(input.dispatcherSessionDuringUpload ? {
           BOTMUX_TEST_ALLOW_IMAGE_UPLOAD: '1',
           BOTMUX_TEST_IMAGE_UPLOAD_SESSION_STATUS:
@@ -367,5 +373,44 @@ describe('explicit-only addressing keeps prose literal', () => {
     expect(card.body.elements[0].content).toContain('@Reviewer 看这里');
     expect(footerText(card)).toContain(`<at id=${HUMAN}>`);
     expect(raw).not.toContain(`<at id=${DISPATCHER}>`);
+  });
+});
+
+describe('chat-scope botmux send footer addresses the turn, not the session creator', () => {
+  const CREATOR = 'ou_session_creator';
+  const QUOTED = 'ou_quoted_human';
+  const base = { binding: 'absent' as const, ownerOpenId: CREATOR, humanSender: HUMAN, noMentionDecisionGate: true };
+
+  it('addresses the turn sender in chat scope', () => {
+    const { card } = runSend({ ...base, args: ['答复'], scope: 'chat' });
+    expect(footerText(card)).toContain(`<at id=${HUMAN}></at>`);
+    expect(footerText(card)).not.toContain(`<at id=${CREATOR}>`);
+  });
+
+  it('addresses the human the bot owner quoted', () => {
+    const { card } = runSend({ ...base, args: ['答复'], scope: 'chat', footerAddresseeOpenId: QUOTED });
+    expect(footerText(card)).toContain(`<at id=${QUOTED}></at>`);
+    expect(footerText(card)).not.toContain(`<at id=${HUMAN}>`);
+    expect(footerText(card)).not.toContain(`<at id=${CREATOR}>`);
+  });
+
+  it('keeps the session owner in thread scope', () => {
+    const { card } = runSend({ ...base, args: ['答复'], footerAddresseeOpenId: QUOTED });
+    expect(footerText(card)).toContain(`<at id=${CREATOR}></at>`);
+    expect(footerText(card)).not.toContain(`<at id=${HUMAN}>`);
+    expect(footerText(card)).not.toContain(`<at id=${QUOTED}>`);
+  });
+
+  it('lets an explicit --mention replace the per-turn addressee', () => {
+    const someone = 'ou_fedcba9876543210fedcba9876543210';
+    const { card } = runSend({ ...base, args: ['--mention', `${someone}:Someone`, '答复'], scope: 'chat', footerAddresseeOpenId: QUOTED });
+    expect(footerText(card)).toContain(`<at id=${someone}></at>`);
+    for (const id of [HUMAN, CREATOR, QUOTED]) expect(footerText(card)).not.toContain(`<at id=${id}>`);
+  });
+
+  it('lets --mention-back keep addressing the turn sender', () => {
+    const { card } = runSend({ ...base, args: ['--mention-back', '答复'], scope: 'chat', footerAddresseeOpenId: QUOTED, noMentionDecisionGate: false });
+    expect(footerText(card)).toContain(`<at id=${HUMAN}></at>`);
+    for (const id of [CREATOR, QUOTED]) expect(footerText(card)).not.toContain(`<at id=${id}>`);
   });
 });

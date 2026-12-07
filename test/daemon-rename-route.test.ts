@@ -51,6 +51,7 @@ const mocks = vi.hoisted(() => {
     getChatMode: vi.fn(async () => 'group' as 'group' | 'topic' | 'p2p'),
     getChatName: vi.fn(async () => null as string | null),
     getChatNameAndMode: vi.fn(async () => ({ name: null, mode: 'group' as const })),
+    getMessageDetail: vi.fn(),
     daemonRequest: vi.fn(async () => ({ status: 200, raw: '', body: { sessions: [] } })),
     resolveSender: vi.fn(async (_appId: string, openId: string | undefined, senderType: string | undefined) => (
       openId
@@ -125,8 +126,10 @@ vi.mock('node-pty', () => ({
 
 vi.mock('../src/im/lark/client.js', async () => {
   const actual = await vi.importActual<any>('../src/im/lark/client.js');
+  mocks.getMessageDetail.mockImplementation(actual.getMessageDetail);
   return {
     ...actual,
+    getMessageDetail: mocks.getMessageDetail,
     replyMessage: mocks.replyMessage,
     sendMessage: mocks.sendMessage,
     isHumanOpenId: mocks.isHumanOpenId,
@@ -2371,6 +2374,49 @@ describe('/rename production routing — must not pre-create a session (review P
     ]);
     expect(mocks.sendMessage).not.toHaveBeenCalled();
     expect(mocks.sendEphemeralCard).not.toHaveBeenCalled();
+  });
+
+  const quotedHuman = { id: 'ou_quoted_human', id_type: 'open_id', sender_type: 'user' } as const;
+  it.each([
+    // A quote of a top-level message: Lark sets root_id = parent_id, no thread_id.
+    ['human', OWNER, quotedHuman, 'ou_quoted_human', { parent_id: 'om_quoted_parent', root_id: 'om_quoted_parent' }],
+    ['bot', OWNER, { id: 'cli_peer_app', id_type: 'app_id', sender_type: 'app' }, undefined, { parent_id: 'om_quoted_parent' }],
+    ['unreadable', OWNER, undefined, undefined, { parent_id: 'om_quoted_parent' }],
+    ['non-owner', 'ou_member', quotedHuman, undefined, { parent_id: 'om_quoted_parent' }],
+    // A plain reply inside a topic: parent_id is the topic root, not a quote.
+    ['topic-reply', OWNER, quotedHuman, undefined, { parent_id: 'om_quoted_parent', root_id: 'om_quoted_parent', thread_id: 'omt_topic' }],
+    // A quote of another message inside a topic.
+    ['topic-quote', OWNER, quotedHuman, 'ou_quoted_human', { parent_id: 'om_quoted_parent', root_id: 'om_topic_root', thread_id: 'omt_topic' }],
+  ] as const)('records the chat-scope footer addressee at ingress when a sender quotes a %s message: %s', async (_case, sender, quotedSender, expected, reply) => {
+    const bot = registerBot({ larkAppId: APP, larkAppSecret: 's', cliId: 'claude-code', allowedUsers: [OWNER, 'ou_member'] });
+    bot.resolvedAllowedUsers = [OWNER, 'ou_member'];
+    const ds = seedLiveChatSession();
+    ds.session.ownerOpenId = 'ou_session_creator';
+    const actualClient = await vi.importActual<typeof import('../src/im/lark/client.js')>('../src/im/lark/client.js');
+    mocks.getMessageDetail.mockImplementation(async (appId: string, id: string, options?: any) => {
+      if (id !== 'om_quoted_parent') return actualClient.getMessageDetail(appId, id, options);
+      if (!quotedSender) throw new Error('fixture lookup failure');
+      return { items: [{ message_id: id, sender: quotedSender }] };
+    });
+    try {
+      const messageId = `om_quote_${_case}`;
+      const event = makeEventData(messageId, '看下');
+      event.sender.sender_id.open_id = sender;
+      Object.assign(event.message, reply);
+      await handleThreadReply(event, { chatId: CHAT, messageId, chatType: 'group', scope: 'chat', anchor: CHAT, larkAppId: APP });
+
+      const context = ds.session.turnReplyContexts?.[messageId];
+      expect(context).toMatchObject({ replyTargetSenderOpenId: sender, replyTargetSenderIsBot: false });
+      expect(context?.footerAddresseeOpenId).toBe(expected);
+      const lookups = mocks.getMessageDetail.mock.calls.filter(call => call[1] === 'om_quoted_parent');
+      if (sender === OWNER && _case !== 'topic-reply') {
+        expect(lookups).toEqual([[APP, 'om_quoted_parent', expect.objectContaining({ userIdType: 'open_id', timeoutMs: 1_500 })]]);
+      } else {
+        expect(lookups).toHaveLength(0);
+      }
+    } finally {
+      mocks.getMessageDetail.mockImplementation(actualClient.getMessageDetail);
+    }
   });
 
   it('`/t /adopt` opens the picker inside the new thread without starting a CLI', async () => {

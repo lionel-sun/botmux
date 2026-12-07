@@ -516,7 +516,7 @@ export function beginReplyTargetTurn(
   replyRootId: string | undefined,
   turnId: string,
   nowIso = new Date().toISOString(),
-  opts?: { quoteOnly?: boolean; substitute?: boolean; senderOpenId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
+  opts?: { quoteOnly?: boolean; substitute?: boolean; senderOpenId?: string; participants?: TurnParticipant[]; participantsIncomplete?: boolean; inThread?: boolean; foldedRootId?: string; sourceMessageId?: string; footerAddresseeOpenId?: string; synthetic?: true; registerSharedTopic?: true; noAnswerRequired?: true; crossChatOrigin?: { sourceChatId: string; followedChatId: string; followedRootMessageId: string } },
 ): void {
   if (isLarkChatId(replyRootId)) replyRootId = undefined;
   // #597: the frozen per-turn dispatch context — the authoritative reply target
@@ -562,6 +562,9 @@ export function beginReplyTargetTurn(
     // never consult this, so recording it there would only be dead metadata.
     ...(ds.scope === 'chat' && opts?.inThread !== undefined
       ? { inThread: opts.inThread }
+      : {}),
+    ...(ds.scope === 'chat' && opts?.footerAddresseeOpenId
+      ? { footerAddresseeOpenId: opts.footerAddresseeOpenId }
       : {}),
   };
   // The output owner records the authenticated origin before bounded UI
@@ -657,6 +660,69 @@ export function frozenReplyContextForTurn(
     return { ...frozen, target: { mode: 'plain', chatId: ds.chatId } };
   }
   return frozen ?? { target: resolveSessionReplyTarget(ds, turnId) };
+}
+
+type ChatTurnHumansSession = {
+  scope?: Session['scope'];
+  turnReplyContexts?: Record<string, Pick<FrozenSessionReplyContext, 'sourceMessageId' | 'footerAddresseeOpenId' | 'replyTargetSenderOpenId' | 'replyTargetSenderIsBot' | 'crossChatOrigin'>>;
+};
+
+/** The human sender of one chat-scope turn opened by an inbound message, and the
+ * other human the bot owner quoted in it when one was recorded. Turns without a
+ * source message (scheduled, inherited) may carry a stale session-wide sender,
+ * and a cross-chat follow-up's sender belongs to another group, so they yield
+ * neither and keep the caller's fallback. */
+export function chatTurnHumans(
+  s: ChatTurnHumansSession,
+  turnId: string | undefined,
+  knownBotOpenIds: ReadonlySet<string> = new Set(),
+): { senderOpenId?: string; quotedOpenId?: string } {
+  if (s.scope !== 'chat' || !turnId) return {};
+  const context = s.turnReplyContexts?.[turnId];
+  if (!context?.sourceMessageId || context.crossChatOrigin) return {};
+  const human = (openId?: string) => openId?.startsWith('ou_') && !knownBotOpenIds.has(openId) ? openId : undefined;
+  return {
+    senderOpenId: context.replyTargetSenderIsBot === false ? human(context.replyTargetSenderOpenId) : undefined,
+    quotedOpenId: human(context.footerAddresseeOpenId),
+  };
+}
+
+/** Default footer addressee of one chat-scope turn: the human the bot owner
+ * quoted, else the turn's human sender. */
+export function chatTurnFooterAddressee(
+  s: ChatTurnHumansSession,
+  turnId: string | undefined,
+  knownBotOpenIds: ReadonlySet<string> = new Set(),
+): string | undefined {
+  const humans = chatTurnHumans(s, turnId, knownBotOpenIds);
+  return humans.quotedOpenId ?? humans.senderOpenId;
+}
+
+/** Sender of the message the bot owner's turn quotes, when that is another
+ * human. Bounded by `timeoutMs`; any failure resolves to undefined. */
+export async function resolveOwnerQuotedFooterAddressee(input: {
+  senderOpenId?: string;
+  ownerOpenId?: string;
+  parentId?: string;
+  getMessageDetail: (messageId: string) => Promise<any>;
+  timeoutMs: number;
+}): Promise<string | undefined> {
+  if (!input.parentId || !input.ownerOpenId || input.senderOpenId !== input.ownerOpenId) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const detail = await Promise.race([
+      input.getMessageDetail(input.parentId),
+      new Promise<undefined>(resolve => { timer = setTimeout(resolve, input.timeoutMs, undefined); }),
+    ]);
+    const sender = detail?.items?.[0]?.sender;
+    const openId = sender?.sender_type === 'user' && sender.id_type === 'open_id' && typeof sender.id === 'string'
+      ? sender.id : undefined;
+    return openId?.startsWith('ou_') && openId !== input.ownerOpenId ? openId : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Window within which sibling turn records are treated as the SAME turn for

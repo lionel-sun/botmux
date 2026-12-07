@@ -170,6 +170,38 @@ describe('buildFooterAddressing', () => {
       { isOncall: false, knownBotOpenIds },
     )).toEqual({ sendTo: undefined, cc: [] });
   });
+
+  it('addresses the chat-scope turn addressee instead of the session creator', () => {
+    expect(buildFooterAddressing(
+      { ownerOpenId: 'ou_creator', lastCallerOpenId: 'ou_turn_sender' },
+      { isOncall: false, knownBotOpenIds, turnAddresseeOpenId: 'ou_turn_sender' },
+    )).toEqual({ sendTo: 'ou_turn_sender', cc: [] });
+  });
+
+  it('lets an explicit mention suppress the turn addressee too', () => {
+    expect(buildFooterAddressing(
+      { ownerOpenId: 'ou_creator' },
+      { isOncall: false, hasExplicitMention: true, knownBotOpenIds, turnAddresseeOpenId: 'ou_turn_sender' },
+    )).toEqual({ sendTo: undefined, cc: [] });
+  });
+
+  it('never addresses a bot turn addressee and keeps the human owner', () => {
+    expect(buildFooterAddressing(
+      { ownerOpenId: 'ou_creator' },
+      { isOncall: false, knownBotOpenIds, turnAddresseeOpenId: 'ou_claude_bot' },
+    )).toEqual({ sendTo: 'ou_creator', cc: [] });
+  });
+
+  it('keeps oncall and substitute addressing on the caller', () => {
+    expect(buildFooterAddressing(
+      { ownerOpenId: 'ou_creator', lastCallerOpenId: 'ou_caller' },
+      { isOncall: true, knownBotOpenIds, turnAddresseeOpenId: 'ou_quoted' },
+    )).toEqual({ sendTo: 'ou_caller', cc: [] });
+    expect(buildFooterAddressing(
+      { ownerOpenId: 'ou_creator', lastCallerOpenId: 'ou_caller' },
+      { isOncall: false, isSubstitute: true, knownBotOpenIds, turnAddresseeOpenId: 'ou_quoted' },
+    )).toEqual({ sendTo: 'ou_caller', cc: [] });
+  });
 });
 
 describe('orderedFooterRecipients', () => {

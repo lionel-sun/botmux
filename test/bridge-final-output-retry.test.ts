@@ -109,6 +109,7 @@ vi.mock('../src/bot-registry.js', () => ({
   // transcript 用例逐个翻转。undefined = 未配置，交由 effectiveReplyDelivery 按缺省
   // 解析（见 completedIdleTurnId 用例）。
   resolveReplyDelivery: vi.fn((): 'send' | 'transcript' | undefined => 'send'),
+  findOncallChatForAnyBot: vi.fn((): { chatId: string } | undefined => undefined),
 }));
 
 vi.mock('../src/config.js', async () => {
@@ -202,7 +203,7 @@ import {
 import { listVcMeetingActions } from '../src/services/vc-meeting-action-store.js';
 import { listVcMeetingListenerMessageIds } from '../src/services/vc-meeting-listener-message-store.js';
 import { getSessionUsageSnapshot } from '../src/core/cost-calculator.js';
-import { getBot, getBotClient, getOwnerOpenId, resolveBrandLabel, resolveReplyDelivery, resolveUsageDisplay } from '../src/bot-registry.js';
+import { findOncallChatForAnyBot, getBot, getBotClient, getOwnerOpenId, resolveBrandLabel, resolveReplyDelivery, resolveUsageDisplay } from '../src/bot-registry.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import {
   clearMessageListenerRunPreviewStore,
@@ -1736,6 +1737,117 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     __testOnly_deliverFinalOutput(ds, finalOutputMsg(), 'tag', 0);
     await vi.advanceTimersByTimeAsync(10);
     expect(String(sessionReply.mock.calls[0][1])).not.toContain('ou_admin_human');
+  });
+
+  it.each([
+    ['chat', undefined, 'ou_asker'],
+    ['chat', 'ou_quoted_human', 'ou_quoted_human'],
+    ['thread', 'ou_quoted_human', 'ou_asker'],
+  ] as const)('%s-scope final_output footer with quoted addressee %s addresses %s', async (scope, quoted, expected) => {
+    const sessionReply = vi.fn(async () => 'om_chat_scope_answer');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.scope = scope;
+    ds.session.scope = scope;
+    ds.session.ownerOpenId = 'ou_creator';
+    ds.session.turnReplyContexts = { 'om_turn_1': {
+      target: scope === 'chat' ? { mode: 'plain', chatId: 'oc_chat' } : { mode: 'thread', rootMessageId: 'om_root' },
+      sourceMessageId: 'om_turn_1', requesterOpenId: 'ou_asker', requesterIsBot: false,
+      replyTargetSenderOpenId: 'ou_asker', replyTargetSenderIsBot: false,
+      ...(quoted ? { footerAddresseeOpenId: quoted } : {}),
+    } };
+    const { __testOnly_deliverFinalOutput } = await import('../src/core/worker-pool.js') as any;
+    __testOnly_deliverFinalOutput(ds, { ...finalOutputMsg(), turnId: 'om_turn_1' }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(10);
+    const sent = String(sessionReply.mock.calls[0][1]);
+    expect(sent).toContain(`<at id=${expected}></at>`);
+    for (const other of ['ou_creator', 'ou_asker', 'ou_quoted_human'].filter(id => id !== expected)) {
+      expect(sent).not.toContain(`<at id=${other}>`);
+    }
+  });
+
+  it('chat-scope final_output keeps the owner footer for a bot turn sender', async () => {
+    const sessionReply = vi.fn(async () => 'om_chat_scope_bot_turn');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.scope = 'chat';
+    ds.session.scope = 'chat';
+    ds.session.ownerOpenId = 'ou_creator';
+    ds.session.turnReplyContexts = { 'turn-1': {
+      target: { mode: 'plain', chatId: 'oc_chat' },
+      sourceMessageId: 'om_turn_1', replyTargetSenderOpenId: 'ou_peer_bot', replyTargetSenderIsBot: true,
+    } };
+    const { __testOnly_deliverFinalOutput } = await import('../src/core/worker-pool.js') as any;
+    __testOnly_deliverFinalOutput(ds, finalOutputMsg(), 'tag', 0);
+    await vi.advanceTimersByTimeAsync(10);
+    const sent = String(sessionReply.mock.calls[0][1]);
+    expect(sent).toContain('<at id=ou_creator></at>');
+    expect(sent).not.toContain('<at id=ou_peer_bot>');
+  });
+
+  function quotedChatTurnDs(): DaemonSession {
+    const ds = makeDs();
+    ds.scope = 'chat';
+    ds.session.scope = 'chat';
+    ds.session.ownerOpenId = 'ou_creator';
+    ds.session.turnReplyContexts = { 'om_turn_1': {
+      target: { mode: 'plain', chatId: 'oc_chat' },
+      sourceMessageId: 'om_turn_1', requesterOpenId: 'ou_bot_owner', requesterIsBot: false,
+      replyTargetSenderOpenId: 'ou_bot_owner', replyTargetSenderIsBot: false,
+      footerAddresseeOpenId: 'ou_quoted_human',
+    } };
+    return ds;
+  }
+
+  it('a scheduled final anchored to a quoting turn never addresses the quoted human', async () => {
+    const sessionReply = vi.fn(async () => 'om_scheduled_answer');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = quotedChatTurnDs();
+    const { __testOnly_deliverFinalOutput } = await import('../src/core/worker-pool.js') as any;
+    __testOnly_deliverFinalOutput(ds, { ...finalOutputMsg(), turnId: 'scheduled-fire-1', replyTurnId: 'om_turn_1' }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(10);
+    const sent = String(sessionReply.mock.calls[0][1]);
+    expect(sent).not.toContain('<at id=ou_quoted_human>');
+    expect(sent).not.toContain('<at id=ou_bot_owner>');
+  });
+
+  it('a chat group whose oncall another bot bound never addresses the quoted human', async () => {
+    vi.mocked(findOncallChatForAnyBot).mockImplementation(chatId => chatId === 'oc_chat' ? { chatId } as any : undefined);
+    try {
+      const sessionReply = vi.fn(async () => 'om_oncall_group_answer');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = quotedChatTurnDs();
+      const { __testOnly_deliverFinalOutput } = await import('../src/core/worker-pool.js') as any;
+      __testOnly_deliverFinalOutput(ds, { ...finalOutputMsg(), turnId: 'om_turn_1' }, 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+      const sent = String(sessionReply.mock.calls[0][1]);
+      expect(findOncallChatForAnyBot).toHaveBeenCalledWith('oc_chat');
+      expect(sent).toContain('<at id=ou_bot_owner></at>');
+      expect(sent).not.toContain('<at id=ou_quoted_human>');
+    } finally {
+      vi.mocked(findOncallChatForAnyBot).mockImplementation(() => undefined);
+    }
+  });
+
+  it('records the turn sender, not the quoted human, as the feedback requester', async () => {
+    vi.mocked(getBot).mockReturnValue({
+      config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code', feedback: { enabled: true } },
+      resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
+    const sessionReply = vi.fn(async () => 'om_quoted_feedback_answer');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = quotedChatTurnDs();
+    ds.feedbackPolicy = normalizeFeedbackPolicy({ enabled: true });
+    const { __testOnly_deliverFinalOutput } = await import('../src/core/worker-pool.js') as any;
+    const { getSkillFeedbackStore } = await import('../src/services/skill-feedback-store.js');
+    __testOnly_deliverFinalOutput(ds, { ...finalOutputMsg(), turnId: 'om_turn_1' }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(String(sessionReply.mock.calls[0][1])).toContain('<at id=ou_quoted_human></at>');
+    const feedbackStore = await getSkillFeedbackStore(config.session.dataDir);
+    await vi.waitFor(async () => {
+      expect(await feedbackStore.findDeliveryByPlatformMessage('lark', ds.larkAppId, 'om_quoted_feedback_answer'))
+        .toMatchObject({ requesterSubjectId: 'ou_bot_owner' });
+    });
   });
 
   it.each(['claude-code', 'codex'])('adds an independent Oncall button on the %s final delivery path', async cliId => {
