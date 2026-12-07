@@ -172,7 +172,7 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     expect(env.processInput(1)).toContain(TURN_NOTE);
     expect(env.processInput(1)).not.toContain('review PR 1650');
     expect(w.notices()).toHaveLength(1);
-    expect(w.notices()[0]).toMatchObject({ turnId: 'om_turn1' });
+    expect(w.notices()[0]).toMatchObject({ turnId: 'om_turn1', kind: 'restart_interruption' });
     expect(w.notices()[0].message).toBe(piNotice(true));
   }, 60_000);
 
@@ -256,6 +256,7 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     // it had written nothing yet).
     await waitUntil(() => w.notices().length === 1, w.logs);
     expect(w.notices()[0].message).toBe(piNotice(false));
+    expect(w.notices()[0].kind).toBe('restart_interruption');
     const readyCount = () => w.messages.filter(msg => msg.type === 'prompt_ready').length;
     const before = readyCount();
     child!.send({ type: 'message', content: 'keep going', turnId: 'om_turn2' } satisfies DaemonToWorker);

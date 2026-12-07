@@ -3686,8 +3686,8 @@ export type WorkerToDaemonBase =
          *  is reforked on every `/restart`, so it cannot own that latch. */
         | 'resume_fallback'
         /** A resumed CLI reported what the previous process left unfinished
-         *  (restart-interruption.ts). During a backend outage the daemon folds
-         *  it into the topic's single outage status card. */
+         *  (restart-interruption.ts). The daemon DMs it to the bot owner only,
+         *  never to the topic or the outage card. */
         | 'restart_interruption'
         /** A known startup dialog (folder trust, login, …) holds a CLI that was
          *  never input-ready. Chat sessions deliver it as plain text like an

@@ -37077,11 +37077,6 @@ function setupWorkerHandlers(
             message: msg.message,
           });
         }
-        // What a resumed CLI lost to a backend outage goes on the topic's one
-        // outage status card instead of a separate message.
-        if (msg.kind === 'restart_interruption'
-            && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
-            && backendOutage.absorbNotice(ds.session.sessionId, msg.message)) break;
         // The card already asks about this dialog. Fork agents and sessions
         // without the hook get no card and keep this notice.
         if (msg.kind === 'claude_permission_prompt') {
@@ -37108,6 +37103,26 @@ function setupWorkerHandlers(
           });
         }
         if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) break;
+        if (msg.kind === 'restart_interruption') {
+          // A lazy cold resume can discover interrupted work long after the
+          // restart, outage card included: tell the owner privately, never the
+          // topic or group, and drop it when the DM cannot be delivered.
+          const owner = getOwnerOpenId(ds.larkAppId);
+          if (!owner || !ownsLifecycleMutation() || readGlobalConfig().maintenance?.notifyOnRestart === false) break;
+          try {
+            const receipt = await sendUserMessage(ds.larkAppId, owner, msg.message, 'text',
+              createHash('sha256').update(`restart:${ds.session.sessionId}:${worker.pid}:${msg.message}`).digest('hex').slice(0, 32),
+              undefined, { beforeWrite: async () => {
+                if (!ownsLifecycleMutation() || getOwnerOpenId(ds.larkAppId) !== owner
+                  || readGlobalConfig().maintenance?.notifyOnRestart === false) throw new Error('restart_notice_withdrawn');
+              } });
+            if (!receipt) throw new Error('restart_notice_missing_receipt');
+            logger.info(`[${t}] Restart interruption owner notice delivered: ${receipt}`);
+          } catch {
+            logger.warn(`[${t}] Restart interruption owner notice failed; no group fallback`);
+          }
+          break;
+        }
         if (msg.kind === 'structured_turn_not_collected' && msg.turnId && ownsLifecycleMutation()) {
           try {
             if (await retireReplyCardDisplay(ds, { ...msg, turnId: msg.turnId },

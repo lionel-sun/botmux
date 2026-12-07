@@ -313,6 +313,7 @@
   "test/reply-render-snapshot-console.test.ts",
   "test/report-publication-ipc.test.ts",
   "test/report-relay-fallback-cli-daemon.test.ts",
+  "test/restart-interruption-owner-dm.test.ts",
   "test/restart-live-worker-env.test.ts",
   "test/restart-live-worker-model.test.ts",
   "test/restart-live-worker-startup-commands.test.ts",

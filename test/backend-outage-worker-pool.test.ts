@@ -24,6 +24,7 @@ vi.mock('../src/im/lark/client.js', () => {
   return {
     updateMessage: vi.fn(async () => {}),
     deleteMessage: vi.fn(async () => {}),
+    sendUserMessage: vi.fn(async () => 'om_owner_dm'),
     MessageWithdrawnError,
     MessageUpdateExpiredError,
   };
@@ -45,6 +46,7 @@ vi.mock('../src/bot-registry.js', () => ({
     botName: 'TestBot',
   })),
   getAllBots: vi.fn(() => []),
+  getOwnerOpenId: vi.fn(() => 'ou_owner'),
 }));
 
 vi.mock('../src/config.js', () => ({
@@ -122,7 +124,7 @@ import {
   isSessionLifecycleInFlight,
   retireWorkerProcessOnly,
 } from '../src/core/worker-pool.js';
-import { updateMessage } from '../src/im/lark/client.js';
+import { sendUserMessage, updateMessage } from '../src/im/lark/client.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 
 function makeFakeWorker() {
@@ -298,7 +300,7 @@ describe('daemon: a lost tmux server is one backend outage', () => {
     expect(repliesTo(ds.session.sessionId)).toHaveLength(1);
   });
 
-  it('folds the resumed CLI\'s interruption notice and a start failure into the card', async () => {
+  it('folds a start failure into the card and DMs the resumed CLI\'s interruption notice to the owner only', async () => {
     const [{ ds, worker }] = sessions;
     serverUp = true;
     worker.emit('message', lostServer);
@@ -314,7 +316,10 @@ describe('daemon: a lost tmux server is one backend outage', () => {
     worker.emit('message', {
       type: 'restart_result', attemptId: restartsOf(worker)[0].attemptId, status: 'succeeded', category: 'prompt_ready',
     });
-    await waitFor(() => vi.mocked(updateMessage).mock.calls.some(c => String(c[2]).includes('已提醒 Codex 检查后继续')), 'notice in card');
+    await waitFor(() => vi.mocked(sendUserMessage).mock.calls.length === 1, 'owner DM');
+    expect(vi.mocked(sendUserMessage).mock.calls[0].slice(0, 3)).toEqual(['app_test', 'ou_owner',
+      '⚠️ 会话刚刚重启（Codex 进程中途退出），重启前的工作被中断：上一轮还没做完。已提醒 Codex 检查后继续。']);
+    expect(vi.mocked(updateMessage).mock.calls.some(c => String(c[2]).includes('已提醒 Codex 检查后继续'))).toBe(false);
     expect(textReplies()).toEqual([]);
     expect(repliesTo(ds.session.sessionId)).toHaveLength(1);
   });
