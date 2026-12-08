@@ -2471,6 +2471,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * (undefined) keeps the streaming card. For users who find the live card noisy.
    */
   disableStreamingCard?: boolean;
+  /** Exact Lark groups that opt out of standalone silent-turn receipts. */
+  noSilentTurnReceiptChats?: string[];
   /** Ordinary Claude Code/Codex replies. Absent preserves legacy delivery. */
   replyCardMode?: import('./services/turn-reply-card.js').ReplyCardMode;
   /** Main controls omitted from live streaming cards. Missing means show all. */
@@ -5452,6 +5454,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       showReplyTiming: entry.showReplyTiming === true || undefined,
       // Retired final-only preference must not opt into an extra terminal card.
       disableStreamingCard: entry.disableStreamingCard === true || entry.replyCardMode === 'final-only' || undefined,
+      noSilentTurnReceiptChats: Array.isArray(entry.noSilentTurnReceiptChats)
+        ? [...new Set<string>(entry.noSilentTurnReceiptChats.filter((id: unknown): id is string =>
+          typeof id === 'string' && /^oc_[a-z0-9]+$/i.test(id)))]
+        : undefined,
       replyCardMode: entry.replyCardMode === 'unified' || entry.replyCardMode === 'final-only' ? 'unified' : undefined,
       thinkingCardToolResult: entry.thinkingCardToolResult === false ? false : undefined,
       replyCardShowTools: entry.replyCardShowTools === false ? false : undefined,

@@ -844,6 +844,7 @@ describe('independent turn terminal receipt', () => {
 
   it('waits for background zero before reporting an empty required reply', async () => {
     const ds = makeDs();
+    botConfig.noSilentTurnReceiptChats = [ds.chatId];
     const turnId = 'om_required_background_empty';
     bindLarkTurn(ds, turnId, 'om_original_topic');
     const appId = ds.larkAppId;
@@ -1938,6 +1939,38 @@ describe('independent turn terminal receipt', () => {
     await vi.waitFor(() => expect(sessionReplyMock).toHaveBeenCalledTimes(1));
     expect(buildTurnTerminalReceiptCard).toHaveBeenCalledWith('silent', expect.anything());
     expect(sessionReplyMock.mock.calls[0]?.[2]).toBe('interactive');
+  });
+
+  it('listed group skips the silent strip but still posts the ordinary completion strip', async () => {
+    const ds = makeDs();
+    botConfig.noSilentTurnReceiptChats = [ds.chatId];
+    bindLarkTurn(ds, 'om_turn_quiet');
+    recordTurnExplicitMention(ds, 'om_turn_quiet', true);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+    await deliver(ds, terminalMsg('om_turn_quiet', { outputDisposition: 'nothing_to_send' }));
+    await settle(ds);
+    expect(ds.silentIdleTurnId).toBe('om_turn_quiet');
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+
+    bindLarkTurn(ds, 'om_turn_answered');
+    await deliver(ds, terminalMsg('om_turn_answered'));
+    await settle(ds);
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    expect(buildTurnTerminalReceiptCard).toHaveBeenCalledWith('completed', expect.anything());
+  });
+
+  it('does not silence a turn that delivers to a different chat than the listed session group', async () => {
+    const ds = makeDs();
+    const turn = 'om_turn_other_destination';
+    botConfig.noSilentTurnReceiptChats = [ds.chatId];
+    bindLarkTurn(ds, turn);
+    ds.session.turnReplyContexts![turn].target = { mode: 'plain', chatId: 'oc_other' };
+    recordTurnExplicitMention(ds, turn, true);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+    await deliver(ds, terminalMsg(turn, { outputDisposition: 'nothing_to_send' }));
+    await settle(ds);
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    expect(sessionReplyMock.mock.calls[0]?.[5]).toMatchObject({ replyTarget: { mode: 'plain', chatId: 'oc_other' } });
   });
 
   it('keeps an ambiguous failure on the existing failure-card UI without adding a strip', async () => {

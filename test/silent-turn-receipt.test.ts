@@ -41,7 +41,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
 
 vi.mock('../src/bot-registry.js', () => ({
   getBot: vi.fn(() => ({
-    config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'codex' },
+    config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'codex', noSilentTurnReceiptChats },
     resolvedAllowedUsers: [],
     botOpenId: 'ou_bot',
     botName: 'TestBot',
@@ -137,9 +137,11 @@ function terminalMsg(
 }
 
 const sessionReplyMock = vi.fn(async () => 'om_receipt');
+let noSilentTurnReceiptChats: string[] | undefined;
 
 describe('deliberate-silence closure (turn_terminal nothing_to_send)', () => {
   beforeEach(() => {
+    noSilentTurnReceiptChats = undefined;
     sessionReplyMock.mockClear();
     sessionReplyMock.mockResolvedValue('om_receipt' as any);
     (buildStreamingCard as any).mockClear();
@@ -185,6 +187,22 @@ describe('deliberate-silence closure (turn_terminal nothing_to_send)', () => {
     await vi.waitFor(() => expect(ds.silentIdleTurnId).toBe('om_turn_plain'));
     await new Promise(r => setTimeout(r, 20));
     expect(sessionReplyMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['listed group', 'group', ['oc_chat'], false],
+    ['unlisted group', 'group', ['oc_other'], true],
+    ['direct message', 'p2p', ['oc_chat'], true],
+  ] as const)('keeps the silent status and obeys the receipt setting for %s', async (_label, chatType, ids, expected) => {
+    noSilentTurnReceiptChats = [...ids];
+    const ds = makeDs();
+    ds.chatType = ds.session.chatType = chatType;
+    const turn = 'om_turn_opt_in';
+    recordTurnExplicitMention(ds, turn, true);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+    await Promise.all(ds.worker!.listeners('message').map(fn => fn(terminalMsg(turn, { outputDisposition: 'nothing_to_send' }))));
+    expect(ds.silentIdleTurnId).toBe(turn);
+    expect(sessionReplyMock).toHaveBeenCalledTimes(expected ? 1 : 0);
   });
 
   it('turn with no origin record at all (non-Lark turn): flag only, no receipt', async () => {

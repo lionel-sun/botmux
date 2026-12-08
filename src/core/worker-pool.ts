@@ -38531,6 +38531,13 @@ function setupWorkerHandlers(
         // must retain their pre-existing explicit-@ text receipt instead;
         // managed turns remain suppressed by the existing gate below.
         const terminalReplyContext = ds.session.turnReplyContexts?.[msg.turnId];
+        const suppressGroupSilentReceipt = () => {
+          const target = terminalReplyContext?.target;
+          return ds.chatType === 'group' && !isPrivateReplySession
+            && (target?.mode !== 'plain' || target.chatId === ds.chatId)
+            && (frozenSink?.kind !== 'im' || frozenSink.chatId === ds.chatId)
+            && getBot(ds.larkAppId).config.noSilentTurnReceiptChats?.includes(ds.chatId) === true;
+        };
         const visibleCarrier = ds.turnTerminalCarriers?.get(msg.turnId);
         const terminalCarrier = isFinalTurnTerminalCarrier(visibleCarrier)
           ? visibleCarrier
@@ -38638,6 +38645,7 @@ function setupWorkerHandlers(
          * terminal routes — and falls back here — again. */
         const postSilentTextReceipt = (fromReceiptRoute = false): void => {
           if (protectedReceiptBlocked()) return;
+          if (!requiresReply && recovery?.kind !== 'partial' && recovery?.kind !== 'uncertain' && suppressGroupSilentReceipt()) return;
           const posted = ds.silentReceiptTurnIds ?? (ds.silentReceiptTurnIds = new Set());
           if (posted.has(msg.turnId)) return;
           // Claim BEFORE sending so a replay racing this await cannot double-post;
@@ -38816,6 +38824,8 @@ function setupWorkerHandlers(
               if (scheduleActiveRuntimePatch(ds)) return undefined;
             }
 
+            if (kind === 'silent' && suppressGroupSilentReceipt()) return undefined;
+
             // An independent strip is meaningful only while this remains
             // the newest turn. A standard card can still be patched safely
             // after type-ahead because it is bound to the old turn itself;
@@ -38834,6 +38844,7 @@ function setupWorkerHandlers(
             for (let attempt = 0; attempt < TERMINAL_RECEIPT_RETRY_BACKOFF_MS.length; attempt++) {
               const delayMs = TERMINAL_RECEIPT_RETRY_BACKOFF_MS[attempt];
               if (delayMs > 0) await new Promise<void>(resolve => setTimeout(resolve, delayMs));
+              if (kind === 'silent' && suppressGroupSilentReceipt()) return undefined;
               if (protectedReceiptBlocked() || !ownsTerminalLifecycle()
                 || (ds.currentTurnId && !sameMergedTurnGroup(ds, ds.currentTurnId, msg.turnId))) {
                 logger.debug(

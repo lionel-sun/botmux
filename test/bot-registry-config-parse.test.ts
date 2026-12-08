@@ -8,6 +8,15 @@ import {
   registerBot,
 } from '../src/bot-registry.js';
 
+it('opts out only for exact Lark groups listed in the bot config', () => {
+  const load = (settings: Record<string, unknown>) => parseBotConfigsFromText(JSON.stringify([{
+    larkAppId: 'cli_receipts_parse', larkAppSecret: 'secret', ...settings,
+  }]))[0];
+  expect(load({}).noSilentTurnReceiptChats).toBeUndefined();
+  expect(load({ noSilentTurnReceiptChats: 'oc_123' }).noSilentTurnReceiptChats).toBeUndefined();
+  expect(load({ noSilentTurnReceiptChats: ['oc_123', 'oc_123', '*', 'ou_123', 123, 'oc_*'] }).noSilentTurnReceiptChats).toEqual(['oc_123']);
+});
+
 describe('collaboration config validation at parse time', () => {
   const entry = (sessionGroup: unknown) => ({
     larkAppId: 'cli_collab_parse', larkAppSecret: 'secret', cliId: 'claude-code', p2pMode: 'group', sessionGroup,
